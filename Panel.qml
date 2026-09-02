@@ -832,17 +832,20 @@ Panel {
 
           // The three steps, numbered, instead of one dense sentence. The
           // button below lands the reader on the exact dashboard page.
+          // StyledText, as the exception to the PlainText rule: these are
+          // string literals owned by this file, nothing external ever lands
+          // in them, and the permission names deserve their bold.
           Repeater {
             model: [
               "1.  Open the Stripe API keys page",
-              "2.  Create restricted key, with Read access\n     to Subscriptions and Charges only",
+              "2.  Create restricted key, with <b>Read</b> access<br>     to <b>Subscriptions</b> and <b>Charges</b> only",
               "3.  Paste the key (rk_live_...) below"
             ]
             delegate: Text {
               required property string modelData
               Layout.fillWidth: true
               text: modelData
-              textFormat: Text.PlainText
+              textFormat: Text.StyledText
               color: root.foreground
               opacity: 0.75
               font.family: root.fontFamily
