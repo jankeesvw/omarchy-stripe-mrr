@@ -208,6 +208,12 @@ Panel {
     authProc.running = true
   }
 
+  // Forget key: the script deletes it, the panel drops back to the
+  // unconfigured view.
+  function forgetKey() {
+    if (!logoutProc.running) logoutProc.running = true
+  }
+
   function close() {
     settingsOpen = false
     authError = ""
@@ -249,6 +255,20 @@ Panel {
         } else {
           root.authError = String((payload && payload.error) || "Could not store the key")
         }
+      }
+    }
+  }
+
+  Process {
+    id: logoutProc
+    command: [root.script, "logout"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        root.configured = false
+        root.mrrText = ""
+        root.mrrCompact = ""
+        root.closeSettings()
+        root.refresh()
       }
     }
   }
@@ -802,13 +822,51 @@ Panel {
           spacing: Style.space(8)
 
           Text {
-            Layout.fillWidth: true
-            text: "Paste a Stripe API key. Use a restricted key (rk_...) with "
-                  + "read access to Subscriptions and Charges: "
-                  + "Dashboard, Developers, API keys, Create restricted key."
+            text: "Connect your Stripe account"
             textFormat: Text.PlainText
             color: root.foreground
-            opacity: 0.8
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+          }
+
+          // The three steps, numbered, instead of one dense sentence. The
+          // button below lands the reader on the exact dashboard page.
+          Repeater {
+            model: [
+              "1.  Open the Stripe API keys page",
+              "2.  Create restricted key, with Read access\n     to Subscriptions and Charges only",
+              "3.  Paste the key (rk_live_...) below"
+            ]
+            delegate: Text {
+              required property string modelData
+              Layout.fillWidth: true
+              text: modelData
+              textFormat: Text.PlainText
+              color: root.foreground
+              opacity: 0.75
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+          }
+
+          FocusableRow {
+            label: "Open the Stripe API keys page"
+            onActivated: {
+              openProc.command = ["xdg-open", "https://dashboard.stripe.com/apikeys"]
+              openProc.running = true
+            }
+          }
+
+          Text {
+            visible: root.configured
+            Layout.fillWidth: true
+            text: "A " + (root.mode === "test" ? "test" : "live") + " key is "
+                  + "already in place. Pasting a new one replaces it."
+            textFormat: Text.PlainText
+            color: root.foreground
+            opacity: 0.6
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
@@ -855,9 +913,26 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
+          Text {
+            Layout.fillWidth: true
+            text: "The key is stored only on this machine and is never shown again."
+            textFormat: Text.PlainText
+            color: root.foreground
+            opacity: 0.5
+            font.family: root.fontFamily
+            font.pixelSize: Math.max(9, Math.round(Style.font.caption * 0.9))
+            wrapMode: Text.WordWrap
+          }
+
           RowLayout {
             Layout.fillWidth: true
+            Layout.bottomMargin: Style.space(4)
             spacing: Style.space(6)
+            FocusableRow {
+              visible: root.configured
+              label: "Forget key"
+              onActivated: root.forgetKey()
+            }
             Item { Layout.fillWidth: true }
             FocusableRow {
               label: "Cancel"
