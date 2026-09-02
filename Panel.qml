@@ -294,12 +294,13 @@ Panel {
     }
   }
 
-  // On gold, the sheen also sweeps once on its own, right as the digits
-  // finish rolling: opening the panel usually happens with the pointer
-  // already on it, and this is the moment being advertised.
+  // On gold, the sheen also sweeps once on its own, right after the card
+  // lands and while the digits are still rolling: opening the panel usually
+  // happens with the pointer already on it, and this is the moment being
+  // advertised.
   Timer {
     id: shineOnOpen
-    interval: 2600
+    interval: 900
     onTriggered: if (root.goldEnabled && root.opened) shineAnim.restart()
   }
 
