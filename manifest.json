@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "jankeesvw.stripe-mrr",
+  "name": "Stripe MRR",
+  "version": "1.0.0",
+  "author": "Jankees van Woezik",
+  "description": "Your Stripe MRR in the bar, with ARR, subscriber counts and the latest payments in a click-open panel.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Stripe MRR",
+    "description": "Your Stripe MRR in the bar, with ARR, subscriber counts and the latest payments in a click-open panel.",
+    "category": "Apps",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": { "chime": false, "gold": false }
+  }
+}

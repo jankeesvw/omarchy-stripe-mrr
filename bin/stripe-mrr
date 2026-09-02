@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+
+# stripe-mrr: compute MRR from the Stripe API and print it as JSON for the
+# panel. All parsing and all arithmetic on Stripe's numbers happens in jq,
+# never in bash, so a value that is not a number fails a parse instead of
+# being evaluated.
+#
+# The API key is a restricted read-only key the user makes in the Stripe
+# dashboard. It travels over stdin (auth) and through a curl config on stdin
+# (requests), never through argv, so it stays out of /proc/PID/cmdline.
+#
+# Commands:
+#   status           whether a key is stored, and test or live mode
+#   auth             store a key, reading {"key":"rk_..."} on stdin
+#   logout           forget the key
+#   summary          MRR, ARR, counts, latest payments, trend
+#   demo on|off      invented data for screenshots; writes become no-ops
+#
+# MRR follows Stripe's own definition as closely as the core API allows:
+# active and past_due subscriptions count, trialing ones do not. Yearly,
+# weekly and daily prices are normalised to a month (12 months, 52/12 weeks,
+# 365/12 days). Metered items and tiered prices without a unit amount cannot
+# be valued from the subscription alone and are skipped, with a count of how
+# many were. Subscription-level discounts are applied; percent_off exactly,
+# amount_off as a monthly approximation.
+
+set -uo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-stripe-mrr"
+KEY_FILE="$CONFIG_DIR/key"
+DEMO_FILE="$CONFIG_DIR/demo"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-stripe-mrr"
+HISTORY_FILE="$CACHE_DIR/history.json"
+SEEN_FILE="$CACHE_DIR/payments-seen.json"
+
+# Overridable for tests only: point the script at a mock instead of Stripe.
+# Whoever can set this environment variable already owns the process, so it
+# adds no attack surface the environment did not have.
+API_BASE="${STRIPE_MRR_API_BASE:-https://api.stripe.com}"
+
+MAX_RESPONSE_BYTES=2097152   # per API page read back into a variable
+MAX_PAGES=20                 # 20 x 100 subscriptions is plenty for a bar widget
+CURL_TIMEOUT=20
+
+die() {
+  jq -n --arg error "$1" '{ok: false, error: $error}'
+  exit 0
+}
+
+command -v jq >/dev/null 2>&1 || {
+  printf '{"ok":false,"error":"jq is not installed"}\n'
+  exit 0
+}
+command -v curl >/dev/null 2>&1 || die "curl is not installed"
+
+# --- private files -----------------------------------------------------------
+
+# The key is the whole credential, so the directory is repaired on every run:
+# a symlink is refused rather than followed, entries this script never wrote
+# are cleared, and modes are forced back to 700/600.
+private_dir() {
+  local dir="$1"
+  mkdir -p -m 700 -- "$dir" 2>/dev/null
+  [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  [[ "$(stat -c '%u' -- "$dir" 2>/dev/null)" == "$(id -u)" ]] || return 1
+  chmod 700 -- "$dir" 2>/dev/null || return 1
+  find "$dir" -mindepth 1 -maxdepth 1 ! -type f -exec rm -rf -- {} + 2>/dev/null
+  find "$dir" -mindepth 1 -maxdepth 1 -type f -exec chmod 600 -- {} + 2>/dev/null
+  return 0
+}
+
+write_private() {
+  local dest="$1" tmp
+  tmp="$(mktemp "$dest.XXXXXX" 2>/dev/null)" || return 1
+  chmod 600 -- "$tmp" 2>/dev/null
+  cat >"$tmp" || { rm -f -- "$tmp"; return 1; }
+  mv -f -- "$tmp" "$dest" || { rm -f -- "$tmp"; return 1; }
+}
+
+# Open once with nofollow and nonblock, bounded, so a symlink or fifo planted
+# on the path reads as nothing rather than being followed or hung on.
+read_bounded_file() {
+  local file="$1" max="$2" blocks
+  blocks=$(( (max + 4095) / 4096 ))
+  dd if="$file" iflag=nofollow,nonblock bs=4096 count="$blocks" 2>/dev/null
+}
+
+demo_on() { [[ -f "$DEMO_FILE" && ! -L "$DEMO_FILE" ]]; }
+
+# --- the key -----------------------------------------------------------------
+
+# rk_ (restricted) or sk_ (secret), test or live. Anything else is refused,
+# which also keeps whatever a key file was replaced with out of a header.
+valid_key() { [[ "$1" =~ ^(rk|sk)_(test|live)_[A-Za-z0-9]{8,247}$ ]]; }
+
+load_key() {
+  KEY="$(read_bounded_file "$KEY_FILE" 4096 | head -1 | tr -d '[:space:]')"
+  [[ -n "$KEY" ]] && valid_key "$KEY"
+}
+
+key_mode() {
+  case "$1" in
+  rk_test_* | sk_test_*) printf 'test' ;;
+  *) printf 'live' ;;
+  esac
+}
+
+# --- talking to Stripe -------------------------------------------------------
+
+# The key goes in through a curl config on stdin. --get with a path that this
+# script assembled from literals and shape-checked ids, never from anything
+# Stripe sent back unchecked.
+# The API version is pinned per request rather than left to the account
+# default: accounts created long ago sit on versions where status=all does
+# not even exist, and a pinned version also means every account hands back
+# the same field shapes. 2023-10-16 embeds the subscription discount as an
+# object, so no expand parameter is needed.
+STRIPE_VERSION="2023-10-16"
+
+api_get() {
+  local path="$1"
+  { printf 'globoff\n'
+    printf 'header = "Authorization: Bearer %s"\n' "$KEY"
+    printf 'header = "Stripe-Version: %s"\n' "$STRIPE_VERSION"; } |
+    curl -sS --config - --max-time "$CURL_TIMEOUT" \
+      -w '\n%{http_code}' "$API_BASE$path" 2>/dev/null |
+    head -c "$MAX_RESPONSE_BYTES"
+}
+
+# Stripe object ids: letters, digits, underscores. Used before an id from a
+# response goes back into a request path.
+valid_id() { [[ "$1" =~ ^[A-Za-z0-9_]{1,255}$ ]]; }
+
+# Fetch every page of a list endpoint into one JSON array of objects, printed
+# on stdout. $1 is the path including its query string; pages are joined with
+# starting_after. On failure it prints a ready {"ok":false,...} document and
+# returns 1: this runs inside command substitutions, where a variable set
+# here never reaches the caller, but stdout does either way.
+fetch_fail() {
+  jq -nc --arg error "$1" '{ok: false, error: $error}'
+  return 1
+}
+# $2 is the file the combined array lands in. Pages go through files, never
+# through a shell variable: an account of any size is megabytes of JSON, and
+# a single exec argument tops out at 128KB on Linux, which is exactly the
+# kind of limit that works on the test account and fails on the real one.
+fetch_all() {
+  local path="$1" out="$2" after="" page body code last i
+  local dir
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/stripe-mrr-pages.XXXXXX")" ||
+    { fetch_fail "Could not make a working directory"; return 1; }
+  chmod 700 -- "$dir"
+  for i in $(seq -w 1 "$MAX_PAGES"); do
+    if [[ -n "$after" ]]; then
+      page="$(api_get "$path&starting_after=$after")"
+    else
+      page="$(api_get "$path")"
+    fi
+    code="${page##*$'\n'}"
+    body="${page%$'\n'*}"
+    if [[ "$code" == "401" || "$code" == "403" ]]; then
+      rm -rf -- "$dir"
+      fetch_fail "Stripe refused the key. Is it still valid, with read access?"
+      return 1
+    fi
+    if [[ "$code" != "200" ]]; then
+      rm -rf -- "$dir"
+      fetch_fail "Could not reach Stripe (HTTP ${code:-none})"
+      return 1
+    fi
+    jq -e . >/dev/null 2>&1 <<<"$body" ||
+      { rm -rf -- "$dir"; fetch_fail "Could not read Stripe's answer"; return 1; }
+    printf '%s' "$body" > "$dir/p$i.json"
+    if [[ "$(jq -r '.has_more // false' <<<"$body" 2>/dev/null)" != "true" ]]; then
+      break
+    fi
+    last="$(jq -r '.data[-1].id // ""' <<<"$body" 2>/dev/null)"
+    valid_id "$last" ||
+      { rm -rf -- "$dir"; fetch_fail "Could not read Stripe's answer"; return 1; }
+    after="$last"
+  done
+  jq -cs 'map(.data // []) | add // []' "$dir"/p*.json > "$out" 2>/dev/null ||
+    { rm -rf -- "$dir"; fetch_fail "Could not read Stripe's answer"; return 1; }
+  rm -rf -- "$dir"
+  return 0
+}
+
+# --- money formatting --------------------------------------------------------
+
+# Whole currency units with thousands separators, from cents. All in awk so
+# no external value ever meets bash arithmetic.
+format_amount() {
+  local cents="$1" currency="$2"
+  awk -v c="$cents" -v cur="$currency" '
+    function sym(cur) {
+      if (cur == "eur") return "\342\202\254"
+      if (cur == "usd") return "$"
+      if (cur == "gbp") return "\302\243"
+      return toupper(cur) " "
+    }
+    BEGIN {
+      units = int((c + 50) / 100)
+      s = sprintf("%d", units)
+      out = ""
+      while (length(s) > 3) {
+        out = "," substr(s, length(s) - 2) out
+        s = substr(s, 1, length(s) - 3)
+      }
+      printf "%s%s%s", sym(cur), s, out
+    }'
+}
+
+# Exact form for a payment row: whole units when the cents are zero, two
+# decimals when they are not. Rounding a transaction would be lying about it.
+format_payment() {
+  local cents="$1" currency="$2"
+  awk -v c="$cents" -v cur="$currency" '
+    function sym(cur) {
+      if (cur == "eur") return "\342\202\254"
+      if (cur == "usd") return "$"
+      if (cur == "gbp") return "\302\243"
+      return toupper(cur) " "
+    }
+    BEGIN {
+      units = int(c / 100)
+      rest = c - units * 100
+      s = sprintf("%d", units)
+      out = ""
+      while (length(s) > 3) {
+        out = "," substr(s, length(s) - 2) out
+        s = substr(s, 1, length(s) - 3)
+      }
+      if (rest == 0) printf "%s%s%s", sym(cur), s, out
+      else printf "%s%s%s.%02d", sym(cur), s, out, rest
+    }'
+}
+
+# Short form for the bar: 12,345 becomes 12.3k, 1,234,567 becomes 1.2M.
+format_compact() {
+  local cents="$1" currency="$2"
+  awk -v c="$cents" -v cur="$currency" '
+    function sym(cur) {
+      if (cur == "eur") return "\342\202\254"
+      if (cur == "usd") return "$"
+      if (cur == "gbp") return "\302\243"
+      return toupper(cur) " "
+    }
+    BEGIN {
+      units = (c + 50) / 100
+      if (units >= 1000000000) { printf "%s%.1fB", sym(cur), units / 1000000000; exit }
+      if (units >= 1000000) { printf "%s%.1fM", sym(cur), units / 1000000; exit }
+      if (units >= 10000) { printf "%s%.1fk", sym(cur), units / 1000; exit }
+      s = sprintf("%d", int(units))
+      out = ""
+      while (length(s) > 3) {
+        out = "," substr(s, length(s) - 2) out
+        s = substr(s, 1, length(s) - 3)
+      }
+      printf "%s%s%s", sym(cur), s, out
+    }'
+}
+
+# --- history -----------------------------------------------------------------
+
+# One MRR figure per day, so the panel can say how the month went. The cache
+# is rebuildable by definition, so a file that does not parse starts over.
+record_history() {
+  local mrr="$1" currency="$2" today existing
+  private_dir "$CACHE_DIR" || return 0
+  today="$(date +%F)"
+  existing="$(read_bounded_file "$HISTORY_FILE" 262144)"
+  jq -e 'type == "array"' <<<"$existing" >/dev/null 2>&1 || existing="[]"
+  jq -c --arg date "$today" --argjson mrr "$mrr" --arg currency "$currency" '
+    [ .[] | select(type == "object" and .date != $date) ]
+    + [{date: $date, mrr: $mrr, currency: $currency}]
+    | sort_by(.date) | .[-90:]
+  ' <<<"$existing" | write_private "$HISTORY_FILE"
+}
+
+# The oldest entry within the last 30 days that shares the headline currency,
+# for a "vs 30 days ago" line. Empty output means there is nothing to compare.
+history_delta() {
+  local mrr="$1" currency="$2" since
+  since="$(date -d '30 days ago' +%F 2>/dev/null)" || return 0
+  read_bounded_file "$HISTORY_FILE" 262144 |
+    jq -r --arg since "$since" --arg currency "$currency" --argjson mrr "$mrr" '
+      if type != "array" then empty else
+        [ .[] | select(type == "object" and .currency == $currency and .date >= $since) ]
+        | sort_by(.date)
+        | if length < 2 then empty else ($mrr - .[0].mrr) end
+      end
+    ' 2>/dev/null
+}
+
+# --- recent payments ---------------------------------------------------------
+
+# One page of charges, newest first: the ten latest successful payments for
+# the panel, each with the dashboard page to open on a click. The URL is a
+# literal prefix plus an id that passed valid_id, never a string Stripe
+# composed. Also counts how many of them are new since the last look, so the
+# panel knows when to ring; the first look ever counts nothing as new, or
+# installing the plugin would open with a chime for old money.
+payments_json() {
+  local mode="$1" page code body
+  page="$(api_get '/v1/charges?limit=50')"
+  code="${page##*$'\n'}"
+  body="${page%$'\n'*}"
+  [[ "$code" == "200" ]] || { printf '{"payments":[],"newPayments":0}'; return 0; }
+
+  local seen latest
+  seen="$(read_bounded_file "$SEEN_FILE" 4096)"
+  jq -e 'type == "object"' <<<"$seen" >/dev/null 2>&1 || seen='{}'
+
+  local computed
+  computed="$(jq -c --argjson seen "$seen" '
+    def agestr:
+      if . < 90 then "now"
+      elif . < 5400 then "\((. / 60) | floor)m ago"
+      elif . < 129600 then "\((. / 3600) | floor)h ago"
+      else "\((. / 86400) | floor)d ago" end;
+
+    [ .data[]? | select(type == "object")
+      | select(.status == "succeeded" and .paid == true)
+      | { id: ((.payment_intent // .id // "") | tostring),
+          created: (.created // 0),
+          amount: (.amount // 0),
+          currency: (.currency // "usd"),
+          who: (((.billing_details.name // .receipt_email // .description
+                  // .calculated_statement_descriptor // "Payment")
+                 | tostring)[0:40]),
+          age: ((now - (.created // 0)) | if . < 0 then 0 else . end | agestr) }
+    ] as $pays |
+    ($seen.latest // null) as $last |
+    { payments: ($pays | .[0:10]),
+      latest: ([$pays[].created] | max // $last // 0),
+      newPayments: (if $last == null then 0
+                    else [$pays[] | select(.created > $last)] | length end) }
+  ' <<<"$body" 2>/dev/null)" || { printf '{"payments":[],"newPayments":0}'; return 0; }
+
+  latest="$(jq -r '.latest // 0' <<<"$computed")"
+  private_dir "$CACHE_DIR" &&
+    jq -nc --argjson latest "$latest" '{latest: $latest}' | write_private "$SEEN_FILE"
+
+  # Format amounts and build dashboard URLs in bash, ids shape-checked.
+  local urlbase="https://dashboard.stripe.com/payments/"
+  [[ "$mode" == "test" ]] && urlbase="https://dashboard.stripe.com/test/payments/"
+  local rows="[]" pay id amount cur text url
+  while IFS= read -r pay; do
+    id="$(jq -r '.id' <<<"$pay")"
+    valid_id "$id" || continue
+    amount="$(jq -r '.amount' <<<"$pay")"
+    cur="$(jq -r '.currency' <<<"$pay")"
+    text="$(format_payment "$amount" "$cur")"
+    url="$urlbase$id"
+    rows="$(jq -c --argjson acc "$rows" --arg text "$text" --arg url "$url" \
+      '$acc + [{who, age, amountText: $text, url: $url}]' <<<"$pay")"
+  done < <(jq -c '.payments[]?' <<<"$computed")
+
+  jq -nc --argjson rows "$rows" \
+    --argjson new "$(jq -r '.newPayments // 0' <<<"$computed")" \
+    '{payments: $rows, newPayments: $new}'
+}
+
+# --- demo --------------------------------------------------------------------
+
+demo_summary() {
+  jq -n \
+    --arg mrrText "$(format_amount 482900 usd)" \
+    --arg mrrCompact "$(format_compact 482900 usd)" \
+    --arg arrText "$(format_amount $((482900 * 12)) usd)" \
+    --arg deltaText "+$(format_amount 21700 usd)" \
+    '{ok: true, configured: true, demo: true, mode: "test", currency: "usd", basis: "subscriptions", periodCount: 0,
+      mrrText: $mrrText, mrrCompact: $mrrCompact, arrText: $arrText,
+      active: 47, pastDue: 2, trialing: 5, skipped: 0,
+      deltaText: $deltaText,
+      otherCurrencies: [],
+      newPayments: 0,
+      payments: [
+        {who: "Emily Carter",      age: "12m ago", amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo1"},
+        {who: "Ridgeline Labs",    age: "1h ago",  amountText: "$199",    url: "https://dashboard.stripe.com/test/payments/pi_demo2"},
+        {who: "T. Alvarez",        age: "3h ago",  amountText: "$49",     url: "https://dashboard.stripe.com/test/payments/pi_demo3"},
+        {who: "Grace Holloway",    age: "5h ago",  amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo4"},
+        {who: "Brightlane Inc",    age: "9h ago",  amountText: "$238",    url: "https://dashboard.stripe.com/test/payments/pi_demo5"},
+        {who: "Owen Whitfield",    age: "14h ago", amountText: "$19.50",  url: "https://dashboard.stripe.com/test/payments/pi_demo6"},
+        {who: "Nova & Sons",       age: "1d ago",  amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo7"},
+        {who: "L. Vandermeer",     age: "1d ago",  amountText: "$467.29", url: "https://dashboard.stripe.com/test/payments/pi_demo8"},
+        {who: "Ridgeline Labs",    age: "2d ago",  amountText: "$199",    url: "https://dashboard.stripe.com/test/payments/pi_demo9"},
+        {who: "Casey Winslow",     age: "2d ago",  amountText: "$49",     url: "https://dashboard.stripe.com/test/payments/pi_demo10"}
+      ]}'
+}
+
+# --- summary -----------------------------------------------------------------
+
+cmd_summary() {
+  if demo_on; then
+    demo_summary
+    return
+  fi
+
+  load_key || {
+    jq -n '{ok: true, configured: false}'
+    return
+  }
+  local mode
+  mode="$(key_mode "$KEY")"
+
+  # On failure the substitution holds fetch_all's ready error document; hand
+  # it over as-is. A variable set inside the substitution would not survive
+  # the subshell, which is why the error travels on stdout. The data itself
+  # goes through a file: see fetch_all.
+  local workdir subsfile ferr status
+  workdir="$(mktemp -d "${TMPDIR:-/tmp}/stripe-mrr-summary.XXXXXX")" ||
+    die "Could not make a working directory"
+  chmod 700 -- "$workdir"
+  # Expanded now, not at exit time: the local is gone by the time the trap
+  # fires, and under set -u that is its own error.
+  trap "rm -rf -- '$workdir'" EXIT
+  subsfile="$workdir/subs.json"
+
+  # One fetch per status rather than status=all: an account with years of
+  # history carries thousands of canceled subscriptions, newest first, and a
+  # bounded number of pages of those never reaches the live ones. The three
+  # statuses the panel cares about are each small.
+  for status in active past_due trialing; do
+    ferr="$(fetch_all "/v1/subscriptions?limit=100&status=$status" "$workdir/$status.json")" ||
+      { printf '%s\n' "$ferr"; exit 0; }
+  done
+  jq -cs 'add' "$workdir/active.json" "$workdir/past_due.json" "$workdir/trialing.json" \
+    > "$subsfile" 2>/dev/null || die "Could not read Stripe's answer"
+
+  # Everything below is jq: selection, normalisation, discounts, grouping.
+  local computed
+  computed="$(jq -c '
+    def monthly_factor($r):
+      (if $r.interval == "month" then 1
+       elif $r.interval == "year" then (1 / 12)
+       elif $r.interval == "week" then (52 / 12)
+       elif $r.interval == "day" then (365 / 12)
+       else 0 end)
+      / (($r.interval_count // 1) | if . <= 0 then 1 else . end);
+
+    # Value one subscription in cents per month, before discounts, plus how
+    # many of its items could not be valued.
+    def item_value:
+      select((.price.recurring // null) != null)
+      | select(.price.recurring.usage_type != "metered")
+      | select((.price.unit_amount // null) != null)
+      | (.price.unit_amount * (.quantity // 1) * monthly_factor(.price.recurring));
+
+    def item_skipped:
+      select((.price.recurring // null) == null
+             or .price.recurring.usage_type == "metered"
+             or (.price.unit_amount // null) == null);
+
+    def discounted($gross):
+      reduce (([.discount // empty] + [.discounts[]? | select(type == "object")])
+              | unique_by(.id // .) | .[] | .coupon // empty) as $c ($gross;
+        if ($c.percent_off // null) != null then . * (1 - $c.percent_off / 100)
+        elif ($c.amount_off // null) != null then . - $c.amount_off
+        else . end)
+      | if . < 0 then 0 else . end;
+
+    [.[] | select(type == "object")] as $all |
+    [$all[] | select(.status == "active" or .status == "past_due")] as $counted |
+
+    ($counted | map({
+      currency: (.currency // "usd"),
+      status,
+      mrr: (discounted([.items.data[]? | item_value] | add // 0)),
+      skipped: ([.items.data[]? | item_skipped] | length)
+    })) as $rows |
+
+    ($rows | group_by(.currency) | map({
+      currency: .[0].currency,
+      mrr: (map(.mrr) | add // 0 | round),
+      count: length
+    }) | sort_by(-.mrr)) as $byCurrency |
+
+    ($byCurrency[0].currency // "usd") as $main |
+
+    {
+      currency: $main,
+      mrr: ($byCurrency[0].mrr // 0),
+      active: ([$all[] | select(.status == "active")] | length),
+      pastDue: ([$all[] | select(.status == "past_due")] | length),
+      trialing: ([$all[] | select(.status == "trialing")] | length),
+      skipped: ($rows | map(.skipped) | add // 0),
+      otherCurrencies: ($byCurrency[1:])
+    }' "$subsfile")" || die "Could not read Stripe's answer"
+
+  # No live subscriptions at all: fall back to plain revenue, the last 30
+  # days of successful charges net of refunds, against the 30 days before
+  # that. An account that bills through invoices or one-off checkouts gets a
+  # figure that means something instead of a truthful but useless zero.
+  local basis="subscriptions" periodCount=0 revDelta=""
+  if [[ "$(jq -r '.active + .pastDue' <<<"$computed")" == "0" ]]; then
+    basis="payments"
+    local since prevsince revcomputed
+    since="$(date -d '30 days ago' +%s)"
+    prevsince="$(date -d '60 days ago' +%s)"
+    ferr="$(fetch_all "/v1/charges?limit=100&created[gte]=$prevsince" "$workdir/charges.json")" ||
+      { printf '%s\n' "$ferr"; exit 0; }
+    revcomputed="$(jq -c --argjson since "$since" '
+      [ .[] | select(type == "object" and .status == "succeeded" and .paid == true)
+        | { currency: (.currency // "usd"),
+            net: ((.amount // 0) - (.amount_refunded // 0)),
+            recent: ((.created // 0) >= $since) } ] as $rows |
+      ($rows | map(select(.recent)) | group_by(.currency)
+        | map({currency: .[0].currency, sum: (map(.net) | add // 0 | round), count: length})
+        | sort_by(-.sum)) as $cur |
+      ($cur[0].currency // "usd") as $main |
+      (($rows | map(select((.recent | not) and .currency == $main) | .net) | add // 0) | round) as $prev |
+      { currency: $main,
+        sum: ($cur[0].sum // 0),
+        count: ($cur[0].count // 0),
+        delta: (($cur[0].sum // 0) - $prev),
+        hadPrev: ($rows | map(select(.recent | not)) | length > 0),
+        others: ($cur[1:] // []) }' "$workdir/charges.json")" ||
+      die "Could not read Stripe's answer"
+    computed="$(jq -c --argjson rev "$revcomputed" '
+      .currency = $rev.currency
+      | .mrr = $rev.sum
+      | .otherCurrencies = ($rev.others | map({currency, mrr: .sum, count}))' <<<"$computed")"
+    periodCount="$(jq -r '.count // 0' <<<"$revcomputed")"
+    if [[ "$(jq -r '.hadPrev' <<<"$revcomputed")" == "true" ]]; then
+      revDelta="$(jq -r '.delta' <<<"$revcomputed")"
+    fi
+  fi
+
+  local payments
+  payments="$(payments_json "$mode")"
+
+  local mrr currency delta deltaJson="null"
+  mrr="$(jq -r '.mrr' <<<"$computed")"
+  currency="$(jq -r '.currency' <<<"$computed")"
+
+  record_history "$mrr" "$currency"
+  if [[ "$basis" == "payments" ]]; then
+    delta="$revDelta"
+  else
+    delta="$(history_delta "$mrr" "$currency")"
+  fi
+  if [[ -n "$delta" ]]; then
+    local sign="+" abs="$delta"
+    if [[ "$delta" == -* ]]; then sign="-"; abs="${delta#-}"; fi
+    deltaJson="$(jq -n --arg t "$sign$(format_amount "$abs" "$currency")" '$t')"
+  fi
+
+  local cents text
+  # Subscriptions in a second currency become one line each: Stripe MRR is a
+  # per-currency figure and pretending to add them up would be making up an
+  # exchange rate.
+  local others="[]" other cur2
+  while IFS= read -r other; do
+    cents="$(jq -r '.mrr // 0' <<<"$other")"
+    cur2="$(jq -r '.currency // "usd"' <<<"$other")"
+    text="$(format_amount "$cents" "$cur2")"
+    others="$(jq -c --argjson acc "$others" --arg text "$text" \
+      '$acc + [{currency, count, mrrText: $text}]' <<<"$other")"
+  done < <(jq -c '.otherCurrencies[]?' <<<"$computed")
+
+  jq -c \
+    --arg mode "$mode" \
+    --arg mrrText "$(format_amount "$mrr" "$currency")" \
+    --arg mrrCompact "$(format_compact "$mrr" "$currency")" \
+    --arg arrText "$(format_amount "$(jq -r '.mrr * 12' <<<"$computed")" "$currency")" \
+    --argjson deltaText "$deltaJson" \
+    --argjson others "$others" \
+    --argjson payments "$payments" \
+    --arg basis "$basis" \
+    --argjson periodCount "${periodCount:-0}" \
+    '. + {ok: true, configured: true, demo: false, mode: $mode,
+          mrrText: $mrrText, mrrCompact: $mrrCompact, arrText: $arrText,
+          deltaText: $deltaText, otherCurrencies: $others,
+          basis: $basis, periodCount: $periodCount}
+     + $payments
+     | del(.mrr)' <<<"$computed"
+}
+
+# --- commands ----------------------------------------------------------------
+
+case "${1:-status}" in
+status)
+  if demo_on; then
+    jq -n '{ok: true, configured: true, demo: true, mode: "test"}'
+  elif load_key; then
+    jq -n --arg mode "$(key_mode "$KEY")" '{ok: true, configured: true, demo: false, mode: $mode}'
+  else
+    jq -n '{ok: true, configured: false, demo: false}'
+  fi
+  ;;
+
+auth)
+  raw="$(head -c 8192)"
+  key="$(jq -r '.key // ""' <<<"$raw" 2>/dev/null | tr -d '[:space:]')"
+  valid_key "$key" || die "That does not look like a Stripe API key (rk_... or sk_...)"
+  private_dir "$CONFIG_DIR" || die "Could not use $CONFIG_DIR"
+  printf '%s\n' "$key" | write_private "$KEY_FILE" || die "Could not store the key"
+  jq -n --arg mode "$(key_mode "$key")" '{ok: true, configured: true, mode: $mode}'
+  ;;
+
+logout)
+  rm -f -- "$KEY_FILE"
+  jq -n '{ok: true, configured: false}'
+  ;;
+
+summary)
+  cmd_summary
+  ;;
+
+demo)
+  case "${2:-}" in
+  on)
+    private_dir "$CONFIG_DIR" || die "Could not use $CONFIG_DIR"
+    printf 'on\n' | write_private "$DEMO_FILE" || die "Could not write $DEMO_FILE"
+    jq -n '{ok: true, demo: true}'
+    ;;
+  off)
+    rm -f -- "$DEMO_FILE"
+    jq -n '{ok: true, demo: false}'
+    ;;
+  *)
+    die "Usage: stripe-mrr demo on|off"
+    ;;
+  esac
+  ;;
+
+*)
+  die "Usage: stripe-mrr [status|auth|logout|summary|demo on|off]"
+  ;;
+esac
