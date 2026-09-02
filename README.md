@@ -28,6 +28,8 @@ You need a Stripe API key. Make a restricted one rather than pasting your secret
 2. Give it **Read** access to **Subscriptions** and **Charges**, and nothing else
 3. Open the panel, press the gear, paste the key
 
+![The settings view, with the three steps and the key field](screenshots/settings.png)
+
 The key is stored in `~/.config/omarchy-stripe-mrr/` (directory mode 700, file 600) and never leaves this machine except in the Authorization header to `api.stripe.com`. It is never passed as a command argument, so it does not show up in the process list. A test key (`rk_test_...`) works too and gets a TEST badge in the panel.
 
 ## Installing

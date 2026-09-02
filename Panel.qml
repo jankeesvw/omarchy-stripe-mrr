@@ -454,7 +454,7 @@ Panel {
           }
 
           Rectangle {
-            visible: root.configured && (root.mode === "test" || root.demo)
+            visible: root.configured && root.mode === "test" && !root.demo
             color: "transparent"
             border.color: root.accent
             border.width: 1
@@ -464,7 +464,7 @@ Panel {
             Text {
               id: modeText
               anchors.centerIn: parent
-              text: root.demo ? "DEMO" : "TEST"
+              text: "TEST"
               textFormat: Text.PlainText
               color: root.accent
               font.family: root.fontFamily
