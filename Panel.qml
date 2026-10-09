@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Stripe MRR: the number in the bar, the story in the panel.
@@ -51,10 +52,10 @@ Panel {
   readonly property color goldShadow: "#8A6408"
 
   readonly property color foreground:
-    goldEnabled ? goldInk : (bar ? bar.foreground : Color.foreground)
-  readonly property color accent: goldEnabled ? goldAccent : Color.accent
+    goldEnabled ? goldInk : (bar ? bar.foreground : Commons.Color.foreground)
+  readonly property color accent: goldEnabled ? goldAccent : Commons.Color.accent
   readonly property color urgent:
-    goldEnabled ? "#7E1B1B" : (bar ? bar.urgent : Color.urgent)
+    goldEnabled ? "#7E1B1B" : (bar ? bar.urgent : Commons.Color.urgent)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   // What the script's summary hands over, kept as plain properties so the
@@ -310,7 +311,7 @@ Panel {
     bar: root.bar
     text: root.barText
     foreground: root.goldEnabled ? root.goldBright
-      : (bar ? bar.barForeground : Color.foreground)
+      : (bar ? bar.barForeground : Commons.Color.foreground)
     dimmed: !root.configured || root.errorText !== ""
     tooltipText: root.errorText !== ""
       ? root.plain(root.errorText)
