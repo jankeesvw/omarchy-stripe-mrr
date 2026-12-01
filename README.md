@@ -90,3 +90,5 @@ bin/stripe-mrr demo on   # invented data, for screenshots
 ## Licence
 
 MIT
+
+The cash register is [Cash Register Fake](https://freesound.org/s/184438/) by CapsLok, CC0, trimmed and converted to mono.
