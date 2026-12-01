@@ -185,16 +185,33 @@ Panel {
     if (opened && valueChanged) Qt.callLater(spinDigits)
   }
 
-  // The chime toggle lives in this widget's entry in shell.json, written the
-  // way the stock clock writes its own settings. Applied locally first so the
-  // switch flips on the click, not on the write coming back.
+  // The settings live in this widget's entry in shell.json, written the way
+  // the stock clock writes its own. Applied locally first so the switch flips
+  // on the click, not on the write coming back. And written once the panel is
+  // closed: a write makes the whole bar go over its configuration, twice, and
+  // on a full bar that freezes whatever is moving in the panel.
+  property var unsavedEntry: null
   function persistSettings(values) {
+    var current = root.unsavedEntry || root.settings
     var entry = { id: root.moduleName }
-    for (var existing in root.settings) {
-      if (existing !== "id") entry[existing] = root.settings[existing]
+    for (var existing in current) {
+      if (existing !== "id") entry[existing] = current[existing]
     }
     for (var key in values) entry[key] = values[key]
+    root.unsavedEntry = entry
     root.settings = entry
+  }
+
+  // The bar hands its own copy of the settings back on all sorts of occasions,
+  // and until the write that copy is the old one.
+  onSettingsChanged: {
+    if (unsavedEntry && settings !== unsavedEntry) settings = unsavedEntry
+  }
+
+  function writeSettings() {
+    var entry = root.unsavedEntry
+    root.unsavedEntry = null
+    if (!entry) return
     if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function") {
       root.bar.shell.updateEntryInline(root.moduleName, entry)
     }
@@ -248,6 +265,13 @@ Panel {
     authError = ""
     controller.hide()
   }
+
+  Timer {
+    interval: 400
+    running: root.unsavedEntry !== null && !root.opened
+    onTriggered: root.writeSettings()
+  }
+  Component.onDestruction: writeSettings()
 
   Process {
     id: summaryProc
