@@ -1,6 +1,6 @@
 # Stripe MRR
 
-Your monthly recurring revenue, sitting in the bar. Click it and the panel tells the rest of the story: the full figure, ARR, how many subscribers are active and in trial, and the ten latest payments. Click a payment and it opens in the Stripe dashboard.
+Your monthly recurring revenue, sitting in the bar. Click it and the panel tells the rest of the story: the full figure, ARR, how many subscribers are active and in trial, and the ten latest payments. Each payment carries the flag of the country it came from, with the name of the country under the pointer. Click a payment and it opens in the Stripe dashboard.
 
 ![The panel, with the MRR up top and the latest payments under it](screenshots/panel.png)
 

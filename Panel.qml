@@ -243,6 +243,15 @@ Panel {
     }
   }
 
+  // A two letter country code as its flag: the two regional indicator symbols
+  // that emoji fonts draw as one.
+  function flagOf(code) {
+    var value = String(code || "")
+    if (!/^[A-Z]{2}$/.test(value)) return ""
+    return String.fromCodePoint(value.charCodeAt(0) + 127397, value.charCodeAt(1) + 127397)
+  }
+  readonly property bool anyFlag: payments.some(function(p) { return flagOf(p.country) !== "" })
+
   // A payment row opens its page in the Stripe dashboard. The script built
   // the URL from a literal prefix and a shape-checked id; this check repeats
   // the promise so a payload from an older or odd script version opens
@@ -850,6 +859,8 @@ Panel {
               required property var modelData
               Layout.fillWidth: true
               who: root.plain(modelData.who)
+              flag: root.flagOf(modelData.country)
+              countryName: root.plain(modelData.countryName)
               age: root.plain(modelData.age)
               amount: root.plain(modelData.amountText)
               onActivated: root.openPayment(modelData.url)
@@ -1199,14 +1210,22 @@ Panel {
     }
   }
 
-  // One payment: name, age, amount. The whole row is the click target and a
-  // tab stop; Enter opens the payment in the dashboard.
+  // One payment: flag, name, age, amount. The whole row is the click target and
+  // a tab stop; Enter opens the payment in the dashboard. The flag says which
+  // country it is under the pointer, or when the keyboard is on the row.
   component PaymentRow: Rectangle {
     id: payRow
+    property string flag: ""
+    property string countryName: ""
     property string who: ""
     property string age: ""
     property string amount: ""
     signal activated()
+
+    // Read off the row's own mouse area, which lies over the flag and would
+    // keep the hover from it.
+    readonly property bool flagHovered: payMouse.containsMouse && root.anyFlag
+      && payMouse.mouseX < payLayout.x + flagText.x + flagText.width + Style.space(2)
 
     implicitHeight: payLayout.implicitHeight + Style.space(6)
     radius: Style.space(4)
@@ -1223,9 +1242,30 @@ Panel {
       anchors.horizontalCenter: parent.horizontalCenter
       spacing: Style.space(6)
 
+      // Kept as a column when this payment has no country, so the names line
+      // up; gone altogether when none of them has one.
+      Text {
+        id: flagText
+        visible: root.anyFlag
+        Layout.alignment: Qt.AlignVCenter
+        Layout.preferredWidth: Math.round(Style.font.body * 1.4)
+        text: payRow.flag
+        textFormat: Text.PlainText
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+
+        // From the flag to the right: centred on it, a long name would stick
+        // out of the card.
+        PanelToolTip {
+          x: 0
+          visible: payRow.flag !== "" && payRow.countryName !== ""
+            && (payRow.flagHovered || payRow.activeFocus)
+          text: payRow.countryName
+        }
+      }
       Text {
         Layout.alignment: Qt.AlignBaseline
-        Layout.maximumWidth: Math.round(payLayout.width * 0.55)
+        Layout.maximumWidth: Math.round(payLayout.width * 0.5)
         text: payRow.who
         textFormat: Text.PlainText
         elide: Text.ElideRight

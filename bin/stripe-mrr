@@ -35,6 +35,7 @@ DEMO_FILE="$CONFIG_DIR/demo"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-stripe-mrr"
 HISTORY_FILE="$CACHE_DIR/history.json"
 SEEN_FILE="$CACHE_DIR/payments-seen.json"
+COUNTRY_NAMES="/usr/share/zoneinfo/iso3166.tab"
 
 # Overridable for tests only: point the script at a mock instead of Stripe.
 # Whoever can set this environment variable already owns the process, so it
@@ -330,8 +331,32 @@ payments_json() {
   seen="$(read_bounded_file "$SEEN_FILE" 4096)"
   jq -e 'type == "object"' <<<"$seen" >/dev/null 2>&1 || seen='{}'
 
+  # Country names come from tzdata, which every machine has. Without it the
+  # panel shows the bare code.
+  local names
+  names="$(read_bounded_file "$COUNTRY_NAMES" 65536)"
+
   local computed
-  computed="$(jq -c --argjson seen "$seen" '
+  computed="$(jq -c --argjson seen "$seen" --arg names "$names" '
+    ($names | split("\n") | map(select(startswith("#") | not) | split("\t")
+      | select(length == 2) | {key: .[0], value: .[1]}) | from_entries) as $countries |
+
+    # Where the money came from: the billing address, or else the country of
+    # the card or account behind the payment. iDEAL says neither, but exists
+    # only for Dutch bank accounts.
+    def country:
+      (.payment_method_details // {}) as $method
+      | (.billing_details.address.country
+         // ($method[$method.type // ""] | objects | .country)
+         // (if $method.type == "ideal" then "NL" else null end)
+         // "")
+      | strings | select(test("^[A-Z]{2}$")) // "";
+
+    # Never the statement descriptor: that is the name of the account itself.
+    def who:
+      (.billing_details.name // .billing_details.email // .receipt_email
+       // .description // "Payment") | tostring | .[0:40];
+
     def agestr:
       if . < 90 then "now"
       elif . < 5400 then "\((. / 60) | floor)m ago"
@@ -344,10 +369,10 @@ payments_json() {
           created: (.created // 0),
           amount: (.amount // 0),
           currency: (.currency // "usd"),
-          who: (((.billing_details.name // .receipt_email // .description
-                  // .calculated_statement_descriptor // "Payment")
-                 | tostring)[0:40]),
+          who: who,
+          country: ([country] | first // ""),
           age: ((now - (.created // 0)) | if . < 0 then 0 else . end | agestr) }
+      | .countryName = ($countries[.country] // .country)
     ] as $pays |
     ($seen.latest // null) as $last |
     { payments: ($pays | .[0:10]),
@@ -372,7 +397,7 @@ payments_json() {
     text="$(format_payment "$amount" "$cur")"
     url="$urlbase$id"
     rows="$(jq -c --argjson acc "$rows" --arg text "$text" --arg url "$url" \
-      '$acc + [{who, age, amountText: $text, url: $url}]' <<<"$pay")"
+      '$acc + [{who, age, country, countryName, amountText: $text, url: $url}]' <<<"$pay")"
   done < <(jq -c '.payments[]?' <<<"$computed")
 
   jq -nc --argjson rows "$rows" \
@@ -473,16 +498,16 @@ demo_summary() {
       active: 47, pastDue: 2, trialing: 5, skipped: 0,
       newPayments: 0,
       payments: [
-        {who: "Emily Carter",      age: "12m ago", amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo1"},
-        {who: "Ridgeline Labs",    age: "1h ago",  amountText: "$199",    url: "https://dashboard.stripe.com/test/payments/pi_demo2"},
-        {who: "T. Alvarez",        age: "3h ago",  amountText: "$49",     url: "https://dashboard.stripe.com/test/payments/pi_demo3"},
-        {who: "Grace Holloway",    age: "5h ago",  amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo4"},
-        {who: "Brightlane Inc",    age: "9h ago",  amountText: "$238",    url: "https://dashboard.stripe.com/test/payments/pi_demo5"},
-        {who: "Owen Whitfield",    age: "14h ago", amountText: "$19.50",  url: "https://dashboard.stripe.com/test/payments/pi_demo6"},
-        {who: "Nova & Sons",       age: "1d ago",  amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo7"},
-        {who: "L. Vandermeer",     age: "1d ago",  amountText: "$467.29", url: "https://dashboard.stripe.com/test/payments/pi_demo8"},
-        {who: "Ridgeline Labs",    age: "2d ago",  amountText: "$199",    url: "https://dashboard.stripe.com/test/payments/pi_demo9"},
-        {who: "Casey Winslow",     age: "2d ago",  amountText: "$49",     url: "https://dashboard.stripe.com/test/payments/pi_demo10"}
+        {who: "Emily Carter",      age: "12m ago", country: "US", countryName: "United States", amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo1"},
+        {who: "Ridgeline Labs",    age: "1h ago",  country: "GB", countryName: "Britain (UK)", amountText: "$199",    url: "https://dashboard.stripe.com/test/payments/pi_demo2"},
+        {who: "T. Alvarez",        age: "3h ago",  country: "ES", countryName: "Spain", amountText: "$49",     url: "https://dashboard.stripe.com/test/payments/pi_demo3"},
+        {who: "Grace Holloway",    age: "5h ago",  country: "IE", countryName: "Ireland", amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo4"},
+        {who: "Brightlane Inc",    age: "9h ago",  country: "CA", countryName: "Canada", amountText: "$238",    url: "https://dashboard.stripe.com/test/payments/pi_demo5"},
+        {who: "Owen Whitfield",    age: "14h ago", country: "AU", countryName: "Australia", amountText: "$19.50",  url: "https://dashboard.stripe.com/test/payments/pi_demo6"},
+        {who: "Nova & Sons",       age: "1d ago",  country: "DE", countryName: "Germany", amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo7"},
+        {who: "L. Vandermeer",     age: "1d ago",  country: "NL", countryName: "Netherlands", amountText: "$467.29", url: "https://dashboard.stripe.com/test/payments/pi_demo8"},
+        {who: "Ridgeline Labs",    age: "2d ago",  country: "GB", countryName: "Britain (UK)", amountText: "$199",    url: "https://dashboard.stripe.com/test/payments/pi_demo9"},
+        {who: "Casey Winslow",     age: "2d ago",  country: "US", countryName: "United States", amountText: "$49",     url: "https://dashboard.stripe.com/test/payments/pi_demo10"}
       ]} + $periods[$period | tostring]'
 }
 
