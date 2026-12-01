@@ -13,7 +13,8 @@
 #   status           whether a key is stored, and test or live mode
 #   auth             store a key, reading {"key":"rk_..."} on stdin
 #   logout           forget the key
-#   summary          MRR, ARR, counts, latest payments, trend
+#   summary [days]   MRR, ARR, counts, latest payments, trend over that many
+#                    days (1 to 90, 30 when left out)
 #   demo on|off      invented data for screenshots; writes become no-ops
 #
 # MRR follows Stripe's own definition as closely as the core API allows:
@@ -260,6 +261,21 @@ format_compact() {
     }'
 }
 
+# --- the period ----------------------------------------------------------------
+
+# How far back the trend looks, in days. The panel passes it from shell.json,
+# so it is shape-checked before anything counts with it; what does not fit
+# falls back to 30 rather than failing the whole summary.
+DEFAULT_PERIOD=30
+MAX_PERIOD=90
+period_days() {
+  if [[ "$1" =~ ^[1-9][0-9]?$ ]] && (( $1 <= MAX_PERIOD )); then
+    printf '%s' "$1"
+  else
+    printf '%s' "$DEFAULT_PERIOD"
+  fi
+}
+
 # --- history -----------------------------------------------------------------
 
 # One MRR figure per day, so the panel can say how the month went. The cache
@@ -273,15 +289,15 @@ record_history() {
   jq -c --arg date "$today" --argjson mrr "$mrr" --arg currency "$currency" '
     [ .[] | select(type == "object" and .date != $date) ]
     + [{date: $date, mrr: $mrr, currency: $currency}]
-    | sort_by(.date) | .[-90:]
+    | sort_by(.date) | .[-91:]
   ' <<<"$existing" | write_private "$HISTORY_FILE"
 }
 
-# The oldest entry within the last 30 days that shares the headline currency,
-# for a "vs 30 days ago" line. Empty output means there is nothing to compare.
+# The oldest entry within the period that shares the headline currency, for a
+# "vs 30 days ago" line. Empty output means there is nothing to compare.
 history_delta() {
-  local mrr="$1" currency="$2" since
-  since="$(date -d '30 days ago' +%F 2>/dev/null)" || return 0
+  local mrr="$1" currency="$2" period="$3" since
+  since="$(date -d "$period days ago" +%F 2>/dev/null)" || return 0
   read_bounded_file "$HISTORY_FILE" 262144 |
     jq -r --arg since "$since" --arg currency "$currency" --argjson mrr "$mrr" '
       if type != "array" then empty else
@@ -364,12 +380,16 @@ payments_json() {
 # --- demo --------------------------------------------------------------------
 
 demo_summary() {
+  # The invented trend scales with the period, so a screenshot of the demo is
+  # a screenshot of settings somebody could actually have.
+  local period="$1"
   jq -n \
+    --argjson period "$period" \
     --arg mrrText "$(format_amount 482900 usd)" \
     --arg mrrCompact "$(format_compact 482900 usd)" \
     --arg arrText "$(format_amount $((482900 * 12)) usd)" \
-    --arg deltaText "+$(format_amount 21700 usd)" \
-    '{ok: true, configured: true, demo: true, mode: "test", currency: "usd", basis: "subscriptions", periodCount: 0,
+    --arg deltaText "+$(format_amount $(( 21700 * period / 30 )) usd)" \
+    '{ok: true, configured: true, demo: true, mode: "test", currency: "usd", basis: "subscriptions", period: $period, periodCount: 0,
       mrrText: $mrrText, mrrCompact: $mrrCompact, arrText: $arrText,
       active: 47, pastDue: 2, trialing: 5, skipped: 0,
       deltaText: $deltaText,
@@ -392,8 +412,11 @@ demo_summary() {
 # --- summary -----------------------------------------------------------------
 
 cmd_summary() {
+  local period
+  period="$(period_days "${1:-}")"
+
   if demo_on; then
-    demo_summary
+    demo_summary "$period"
     return
   fi
 
@@ -488,19 +511,22 @@ cmd_summary() {
       otherCurrencies: ($byCurrency[1:])
     }' "$subsfile")" || die "Could not read Stripe's answer"
 
-  # No live subscriptions at all: fall back to plain revenue, the last 30
-  # days of successful charges net of refunds, against the 30 days before
-  # that. An account that bills through invoices or one-off checkouts gets a
-  # figure that means something instead of a truthful but useless zero.
+  # No live subscriptions at all: fall back to plain revenue, the successful
+  # charges of the period net of refunds, against the same number of days
+  # before that. An account that bills through invoices or one-off checkouts
+  # gets a figure that means something instead of a truthful but useless zero.
   local basis="subscriptions" periodCount=0 revDelta=""
   if [[ "$(jq -r '.active + .pastDue' <<<"$computed")" == "0" ]]; then
     basis="payments"
     local since prevsince revcomputed
-    since="$(date -d '30 days ago' +%s)"
-    prevsince="$(date -d '60 days ago' +%s)"
+    since="$(date -d "$period days ago" +%s)"
+    prevsince="$(date -d "$(( period * 2 )) days ago" +%s)"
     ferr="$(fetch_all "/v1/charges?limit=100&created[gte]=$prevsince" "$workdir/charges.json")" ||
       { printf '%s\n' "$ferr"; exit 0; }
-    revcomputed="$(jq -c --argjson since "$since" '
+    # A fetch that filled every page it may has not reached the far end of
+    # the earlier period, and half a period is nothing to compare with.
+    revcomputed="$(jq -c --argjson since "$since" --argjson cap "$(( MAX_PAGES * 100 ))" '
+      (length >= $cap) as $full |
       [ .[] | select(type == "object" and .status == "succeeded" and .paid == true)
         | { currency: (.currency // "usd"),
             net: ((.amount // 0) - (.amount_refunded // 0)),
@@ -514,7 +540,7 @@ cmd_summary() {
         sum: ($cur[0].sum // 0),
         count: ($cur[0].count // 0),
         delta: (($cur[0].sum // 0) - $prev),
-        hadPrev: ($rows | map(select(.recent | not)) | length > 0),
+        hadPrev: (($full | not) and ($rows | map(select(.recent | not)) | length > 0)),
         others: ($cur[1:] // []) }' "$workdir/charges.json")" ||
       die "Could not read Stripe's answer"
     computed="$(jq -c --argjson rev "$revcomputed" '
@@ -538,7 +564,7 @@ cmd_summary() {
   if [[ "$basis" == "payments" ]]; then
     delta="$revDelta"
   else
-    delta="$(history_delta "$mrr" "$currency")"
+    delta="$(history_delta "$mrr" "$currency" "$period")"
   fi
   if [[ -n "$delta" ]]; then
     local sign="+" abs="$delta"
@@ -568,11 +594,12 @@ cmd_summary() {
     --argjson others "$others" \
     --argjson payments "$payments" \
     --arg basis "$basis" \
+    --argjson period "$period" \
     --argjson periodCount "${periodCount:-0}" \
     '. + {ok: true, configured: true, demo: false, mode: $mode,
           mrrText: $mrrText, mrrCompact: $mrrCompact, arrText: $arrText,
           deltaText: $deltaText, otherCurrencies: $others,
-          basis: $basis, periodCount: $periodCount}
+          basis: $basis, period: $period, periodCount: $periodCount}
      + $payments
      | del(.mrr)' <<<"$computed"
 }
@@ -605,7 +632,7 @@ logout)
   ;;
 
 summary)
-  cmd_summary
+  cmd_summary "${2:-}"
   ;;
 
 demo)
@@ -626,6 +653,6 @@ demo)
   ;;
 
 *)
-  die "Usage: stripe-mrr [status|auth|logout|summary|demo on|off]"
+  die "Usage: stripe-mrr [status|auth|logout|summary [days]|demo on|off]"
   ;;
 esac

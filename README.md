@@ -20,6 +20,16 @@ Multiple currencies are not added up, because that would mean inventing an excha
 
 The "vs 30 days ago" line appears once the widget has been running long enough to have something to compare against. It keeps one MRR figure per day, locally.
 
+## The period
+
+Thirty days is the default, and the settings (the gear in the panel) change it to 7 or 90. Any other number of days from 1 to 90 works too:
+
+```bash
+omarchy bar set jankeesvw.stripe-mrr period 14 --json
+```
+
+The period is what the trend compares against. MRR itself does not depend on it. On an account without live subscriptions, where the headline is plain revenue, it is also the stretch of days that revenue is counted over.
+
 ## Setup
 
 You need a Stripe API key. Make a restricted one rather than pasting your secret key:
@@ -71,6 +81,7 @@ While you are at it, consider deleting the restricted key in the Stripe dashboar
 ```bash
 bin/stripe-mrr status
 bin/stripe-mrr summary
+bin/stripe-mrr summary 7   # trend over the last week
 printf '%s' '{"key":"rk_live_..."}' | bin/stripe-mrr auth
 bin/stripe-mrr logout
 bin/stripe-mrr demo on   # invented data, for screenshots

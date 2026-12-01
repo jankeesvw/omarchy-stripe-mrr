@@ -74,8 +74,11 @@ Panel {
   property var payments: []
   property var otherCurrencies: []
   // "subscriptions" or "payments": what the headline figure is based on. An
-  // account without live subscriptions shows the last 30 days of revenue.
+  // account without live subscriptions shows the revenue of the period.
   property string basis: "subscriptions"
+  // The period the figures on screen were computed with, which for a moment
+  // after a click is not yet the period that was asked for.
+  property int shownPeriod: 30
   property int periodCount: 0
   property string errorText: ""
   property bool loaded: false
@@ -89,6 +92,23 @@ Panel {
   function spinDigits() { spinSerial++ }
 
   readonly property bool chimeEnabled: settings && settings.chime === true
+
+  // How many days the trend looks back. The settings offer the three common
+  // ones; anything else from 1 to 90 can be set in the bar's configuration.
+  readonly property var periodChoices: [7, 30, 90]
+  readonly property int period: {
+    var days = Math.floor(Number(settings ? settings.period : 0))
+    return days >= 1 && days <= 90 ? days : 30
+  }
+  onPeriodChanged: refresh()
+
+  // A refresh asked for while one is under way runs right after it, or a
+  // period picked during a fetch would wait for the next five minute tick.
+  property bool refreshQueued: false
+
+  function daysText(days) {
+    return days === 1 ? "day" : days + " days"
+  }
 
   function plain(value) {
     return String(value || "").replace(/[<>]/g, "")
@@ -117,7 +137,8 @@ Panel {
     : (bar ? bar.barSize : Style.bar.sizeHorizontal)
 
   function refresh() {
-    if (!summaryProc.running) summaryProc.running = true
+    if (summaryProc.running) refreshQueued = true
+    else summaryProc.running = true
   }
 
   function applySummary(payload) {
@@ -146,6 +167,7 @@ Panel {
     payments = payload.payments || []
     otherCurrencies = payload.otherCurrencies || []
     basis = String(payload.basis || "subscriptions")
+    shownPeriod = Number(payload.period) || 30
     periodCount = Number(payload.periodCount) || 0
 
     // The chime rings on new money whether or not anyone is looking; the
@@ -223,7 +245,12 @@ Panel {
 
   Process {
     id: summaryProc
-    command: [root.script, "summary"]
+    command: [root.script, "summary", String(root.period)]
+    onExited: {
+      if (!root.refreshQueued) return
+      root.refreshQueued = false
+      Qt.callLater(root.refresh)
+    }
     stdout: StdioCollector {
       onStreamFinished: {
         var payload
@@ -641,7 +668,8 @@ Panel {
           Text {
             Layout.alignment: Qt.AlignHCenter
             visible: root.basis === "payments"
-            text: "REVENUE · LAST 30 DAYS · " + root.periodCount + " PAYMENTS"
+            text: "REVENUE · LAST " + root.daysText(root.shownPeriod).toUpperCase()
+              + " · " + root.periodCount + (root.periodCount === 1 ? " PAYMENT" : " PAYMENTS")
             textFormat: Text.PlainText
             color: root.foreground
             opacity: 0.5
@@ -654,7 +682,9 @@ Panel {
             Layout.alignment: Qt.AlignHCenter
             visible: root.deltaText !== ""
             text: root.plain(root.deltaText)
-              + (root.basis === "payments" ? " vs previous 30 days" : " vs 30 days ago")
+              + (root.basis === "payments"
+                 ? " vs previous " + root.daysText(root.shownPeriod)
+                 : " vs " + (root.shownPeriod === 1 ? "1 day" : root.daysText(root.shownPeriod)) + " ago")
             textFormat: Text.PlainText
             color: root.deltaText.charAt(0) === "-" ? root.urgent : root.accent
             opacity: 0.85
@@ -822,6 +852,40 @@ Panel {
           visible: root.settingsOpen
           Layout.fillWidth: true
           spacing: Style.space(8)
+
+          // The period, above the key because it is what somebody with a key
+          // in place comes here for. A click applies at once: Save and Cancel
+          // below are about the key.
+          RowLayout {
+            visible: root.configured
+            Layout.fillWidth: true
+            spacing: Style.space(6)
+
+            Text {
+              Layout.fillWidth: true
+              text: "Compare over"
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Repeater {
+              model: root.periodChoices
+              delegate: FocusableRow {
+                required property int modelData
+                label: modelData + "d"
+                emphasized: root.period === modelData
+                onActivated: root.persistSettings({ period: modelData })
+              }
+            }
+          }
+
+          PanelSeparator {
+            visible: root.configured
+            Layout.fillWidth: true
+            Layout.topMargin: Style.space(4)
+          }
 
           Text {
             text: "Connect your Stripe account"
