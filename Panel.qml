@@ -101,7 +101,33 @@ Panel {
     var days = Math.floor(Number(settings ? settings.period : 0))
     return days >= 1 && days <= 365 ? days : 30
   }
-  onPeriodChanged: refresh()
+  onPeriodChanged: if (!showPeriod(period)) refresh()
+
+  // The figures per period, as the last fetch worked them out. The first fetch
+  // and every one with the panel open ask for all the choices at once, so
+  // picking another one shows it on the click instead of after a round trip to
+  // Stripe. In between only the period in the bar is kept fresh.
+  property var periods: ({})
+
+  function showPeriod(days) {
+    var figures = periods[String(days)]
+    if (!figures) return false
+    var text = String(figures.mrrText || "")
+    var valueChanged = text !== mrrText
+    mrrText = text
+    mrrCompact = String(figures.mrrCompact || "")
+    arrText = String(figures.arrText || "")
+    deltaText = figures.deltaText === null || figures.deltaText === undefined
+      ? "" : String(figures.deltaText)
+    otherCurrencies = figures.otherCurrencies || []
+    periodCount = Number(figures.periodCount) || 0
+    periodPartial = figures.periodPartial === true
+    shownPeriod = days
+    // A value that just changed rolls in on its reels; Qt.callLater so the
+    // rebuilt delegates exist before they are told to spin.
+    if (opened && valueChanged) Qt.callLater(spinDigits)
+    return true
+  }
 
   // A refresh asked for while one is under way runs right after it, or a
   // period picked during a fetch would wait for the next five minute tick.
@@ -138,8 +164,15 @@ Panel {
     : (bar ? bar.barSize : Style.bar.sizeHorizontal)
 
   function refresh() {
-    if (summaryProc.running) refreshQueued = true
-    else summaryProc.running = true
+    if (summaryProc.running) {
+      refreshQueued = true
+      return
+    }
+    // Put together here and not in a binding: this runs from the handlers of
+    // the very properties it reads, before a binding on them has caught up.
+    summaryProc.command = [script, "summary", String(period)].concat(
+      opened || !loaded ? periodChoices.map(String) : [])
+    summaryProc.running = true
   }
 
   function applySummary(payload) {
@@ -152,25 +185,22 @@ Panel {
     errorText = ""
     configured = payload.configured === true
     if (!configured) return
+    // Figures of another account, or of the demo, are not figures to keep.
+    var sameSource = demo === (payload.demo === true) && mode === String(payload.mode || "")
+      && basis === String(payload.basis || "subscriptions")
+    var merged = {}
+    for (var known in (sameSource ? periods : {})) merged[known] = periods[known]
+    for (var days in (payload.periods || {})) merged[days] = payload.periods[days]
+    periods = merged
     demo = payload.demo === true
     mode = String(payload.mode || "")
-    var freshText = String(payload.mrrText || "")
-    var valueChanged = freshText !== mrrText
-    mrrText = freshText
-    mrrCompact = String(payload.mrrCompact || "")
-    arrText = String(payload.arrText || "")
-    deltaText = payload.deltaText === null || payload.deltaText === undefined
-      ? "" : String(payload.deltaText)
     activeCount = Number(payload.active) || 0
     pastDueCount = Number(payload.pastDue) || 0
     trialingCount = Number(payload.trialing) || 0
     skippedCount = Number(payload.skipped) || 0
     payments = payload.payments || []
-    otherCurrencies = payload.otherCurrencies || []
     basis = String(payload.basis || "subscriptions")
-    shownPeriod = Number(payload.period) || 30
-    periodCount = Number(payload.periodCount) || 0
-    periodPartial = payload.periodPartial === true
+    if (!showPeriod(period)) showPeriod(Number(payload.period) || 30)
 
     // The chime rings on new money whether or not anyone is looking; the
     // script counts nothing as new on its very first look, so installing the
@@ -179,10 +209,6 @@ Panel {
     if (fresh > 0 && root.chimeEnabled && !chimeProc.running) {
       chimeProc.running = true
     }
-
-    // A value that just changed rolls in on its reels; Qt.callLater so the
-    // rebuilt delegates exist before they are told to spin.
-    if (opened && valueChanged) Qt.callLater(spinDigits)
   }
 
   // The settings live in this widget's entry in shell.json, written the way
@@ -275,7 +301,6 @@ Panel {
 
   Process {
     id: summaryProc
-    command: [root.script, "summary", String(root.period)]
     onExited: {
       if (!root.refreshQueued) return
       root.refreshQueued = false
@@ -307,6 +332,7 @@ Panel {
         if (payload && payload.ok === true) {
           root.authError = ""
           keyField.text = ""
+          root.periods = ({})
           root.closeSettings()
           root.refreshing = true
           root.refresh()
@@ -325,6 +351,7 @@ Panel {
         root.configured = false
         root.mrrText = ""
         root.mrrCompact = ""
+        root.periods = ({})
         root.closeSettings()
         root.refresh()
       }

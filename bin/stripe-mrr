@@ -13,8 +13,10 @@
 #   status           whether a key is stored, and test or live mode
 #   auth             store a key, reading {"key":"rk_..."} on stdin
 #   logout           forget the key
-#   summary [days]   MRR, ARR, counts, latest payments, trend over that many
-#                    days (1 to 365, 30 when left out)
+#   summary [days] [more days...]
+#                    MRR, ARR, counts, latest payments, trend over that many
+#                    days (1 to 365, 30 when left out); more days add their
+#                    figures under "periods", worked out from the same fetch
 #   demo on|off      invented data for screenshots; writes become no-ops
 #
 # MRR follows Stripe's own definition as closely as the core API allows:
@@ -315,10 +317,11 @@ history_delta() {
 # literal prefix plus an id that passed valid_id, never a string Stripe
 # composed. Also counts how many of them are new since the last look, so the
 # panel knows when to ring; the first look ever counts nothing as new, or
-# installing the plugin would open with a chime for old money.
+# installing the plugin would open with a chime for old money. $2 is the file
+# the page was fetched into.
 payments_json() {
   local mode="$1" page code body
-  page="$(api_get '/v1/charges?limit=50')"
+  page="$(cat -- "$2" 2>/dev/null)"
   code="${page##*$'\n'}"
   body="${page%$'\n'*}"
   [[ "$code" == "200" ]] || { printf '{"payments":[],"newPayments":0}'; return 0; }
@@ -377,23 +380,97 @@ payments_json() {
     '{payments: $rows, newPayments: $new}'
 }
 
+# --- figures -----------------------------------------------------------------
+
+# What one period comes to, from the charges in $2, which may reach back
+# further than this period needs. A fetch that filled every page it may has an
+# end that is not the end of the account: an earlier period it does not cover
+# is nothing to compare with, and a period it does not cover itself makes the
+# figure a lower bound, which the panel says.
+revenue_figures() {
+  local days="$1" file="$2" since prevsince
+  since="$(date -d "$days days ago" +%s)"
+  prevsince="$(date -d "$(( days * 2 )) days ago" +%s)"
+  jq -c --argjson since "$since" --argjson prevsince "$prevsince" \
+    --argjson cap "$(( MAX_PAGES * 100 ))" '
+    (if length >= $cap then ([.[] | objects | .created // 0] | min // 0) else 0 end) as $reach |
+    [ .[] | select(type == "object" and .status == "succeeded" and .paid == true)
+      | { currency: (.currency // "usd"),
+          net: ((.amount // 0) - (.amount_refunded // 0)),
+          created: (.created // 0) }
+      | select(.created >= $prevsince) ] as $rows |
+    ($rows | map(select(.created >= $since)) | group_by(.currency)
+      | map({currency: .[0].currency, mrr: (map(.net) | add // 0 | round), count: length})
+      | sort_by(-.mrr)) as $cur |
+    ($cur[0].currency // "usd") as $main |
+    ($rows | map(select(.created < $since))) as $before |
+    { currency: $main,
+      mrr: ($cur[0].mrr // 0),
+      count: ($cur[0].count // 0),
+      partial: ($reach > $since),
+      delta: (if $reach > $prevsince or ($before | length) == 0 then null
+              else ($cur[0].mrr // 0)
+                   - ($before | map(select(.currency == $main) | .net) | add // 0 | round) end),
+      others: ($cur[1:] // []) }' "$file"
+}
+
+# The fields of the payload that depend on the period, from the figures in $1.
+figures_json() {
+  local fig="$1" mrr currency delta deltaJson="null"
+  mrr="$(jq -r '.mrr' <<<"$fig")"
+  currency="$(jq -r '.currency' <<<"$fig")"
+  delta="$(jq -r '.delta // ""' <<<"$fig")"
+  if [[ -n "$delta" ]]; then
+    local sign="+" abs="$delta"
+    if [[ "$delta" == -* ]]; then sign="-"; abs="${delta#-}"; fi
+    deltaJson="$(jq -n --arg t "$sign$(format_amount "$abs" "$currency")" '$t')"
+  fi
+
+  # Subscriptions in a second currency become one line each: Stripe MRR is a
+  # per-currency figure and pretending to add them up would be making up an
+  # exchange rate.
+  local others="[]" other cents cur2 text
+  while IFS= read -r other; do
+    cents="$(jq -r '.mrr // 0' <<<"$other")"
+    cur2="$(jq -r '.currency // "usd"' <<<"$other")"
+    text="$(format_amount "$cents" "$cur2")"
+    others="$(jq -c --argjson acc "$others" --arg text "$text" \
+      '$acc + [{currency, count, mrrText: $text}]' <<<"$other")"
+  done < <(jq -c '.others[]?' <<<"$fig")
+
+  jq -c \
+    --arg mrrText "$(format_amount "$mrr" "$currency")" \
+    --arg mrrCompact "$(format_compact "$mrr" "$currency")" \
+    --arg arrText "$(format_amount "$(jq -r '.mrr * 12' <<<"$fig")" "$currency")" \
+    --argjson deltaText "$deltaJson" \
+    --argjson others "$others" \
+    '{currency, mrrText: $mrrText, mrrCompact: $mrrCompact, arrText: $arrText,
+      deltaText: $deltaText, otherCurrencies: $others,
+      periodCount: .count, periodPartial: .partial}' <<<"$fig"
+}
+
 # --- demo --------------------------------------------------------------------
 
 demo_summary() {
   # The invented trend scales with the period, so a screenshot of the demo is
   # a screenshot of settings somebody could actually have.
-  local period="$1"
+  local period="$1" periods="{}" days
+  for days in "$@"; do
+    periods="$(jq -c --arg days "$days" \
+      --arg mrrText "$(format_amount 482900 usd)" \
+      --arg mrrCompact "$(format_compact 482900 usd)" \
+      --arg arrText "$(format_amount $((482900 * 12)) usd)" \
+      --arg deltaText "+$(format_amount $(( 21700 * days / 30 )) usd)" \
+      '.[$days] = {currency: "usd", mrrText: $mrrText, mrrCompact: $mrrCompact,
+                   arrText: $arrText, deltaText: $deltaText, otherCurrencies: [],
+                   periodCount: 0, periodPartial: false}' <<<"$periods")"
+  done
   jq -n \
     --argjson period "$period" \
-    --arg mrrText "$(format_amount 482900 usd)" \
-    --arg mrrCompact "$(format_compact 482900 usd)" \
-    --arg arrText "$(format_amount $((482900 * 12)) usd)" \
-    --arg deltaText "+$(format_amount $(( 21700 * period / 30 )) usd)" \
-    '{ok: true, configured: true, demo: true, mode: "test", currency: "usd", basis: "subscriptions", period: $period, periodCount: 0,
-      mrrText: $mrrText, mrrCompact: $mrrCompact, arrText: $arrText,
+    --argjson periods "$periods" \
+    '{ok: true, configured: true, demo: true, mode: "test", basis: "subscriptions",
+      period: $period, periods: $periods,
       active: 47, pastDue: 2, trialing: 5, skipped: 0,
-      deltaText: $deltaText,
-      otherCurrencies: [],
       newPayments: 0,
       payments: [
         {who: "Emily Carter",      age: "12m ago", amountText: "$89",     url: "https://dashboard.stripe.com/test/payments/pi_demo1"},
@@ -406,17 +483,23 @@ demo_summary() {
         {who: "L. Vandermeer",     age: "1d ago",  amountText: "$467.29", url: "https://dashboard.stripe.com/test/payments/pi_demo8"},
         {who: "Ridgeline Labs",    age: "2d ago",  amountText: "$199",    url: "https://dashboard.stripe.com/test/payments/pi_demo9"},
         {who: "Casey Winslow",     age: "2d ago",  amountText: "$49",     url: "https://dashboard.stripe.com/test/payments/pi_demo10"}
-      ]}'
+      ]} + $periods[$period | tostring]'
 }
 
 # --- summary -----------------------------------------------------------------
 
 cmd_summary() {
-  local period
+  # The period on screen first, then any others to work out alongside it.
+  local period days
   period="$(period_days "${1:-}")"
+  local -a all=("$period")
+  for days in "${@:2:7}"; do
+    days="$(period_days "$days")"
+    [[ " ${all[*]} " == *" $days "* ]] || all+=("$days")
+  done
 
   if demo_on; then
-    demo_summary "$period"
+    demo_summary "${all[@]}"
     return
   fi
 
@@ -443,11 +526,26 @@ cmd_summary() {
   # One fetch per status rather than status=all: an account with years of
   # history carries thousands of canceled subscriptions, newest first, and a
   # bounded number of pages of those never reaches the live ones. The three
-  # statuses the panel cares about are each small.
+  # statuses the panel cares about are each small. They do not need each
+  # other, nor the page of latest payments, so all four run at once.
+  local -A pids=()
   for status in active past_due trialing; do
-    ferr="$(fetch_all "/v1/subscriptions?limit=100&status=$status" "$workdir/$status.json")" ||
-      { printf '%s\n' "$ferr"; exit 0; }
+    fetch_all "/v1/subscriptions?limit=100&status=$status" "$workdir/$status.json" \
+      > "$workdir/$status.err" &
+    pids[$status]=$!
   done
+  api_get '/v1/charges?limit=50' > "$workdir/latest.page" &
+  pids[latest]=$!
+  local failed=""
+  for status in active past_due trialing; do
+    wait "${pids[$status]}" || failed="${failed:-$status}"
+  done
+  wait "${pids[latest]}"
+  if [[ -n "$failed" ]]; then
+    ferr="$(cat -- "$workdir/$failed.err")"
+    printf '%s\n' "${ferr:-$(fetch_fail "Could not reach Stripe")}"
+    exit 0
+  fi
   jq -cs 'add' "$workdir/active.json" "$workdir/past_due.json" "$workdir/trialing.json" \
     > "$subsfile" 2>/dev/null || die "Could not read Stripe's answer"
 
@@ -515,97 +613,46 @@ cmd_summary() {
   # charges of the period net of refunds, against the same number of days
   # before that. An account that bills through invoices or one-off checkouts
   # gets a figure that means something instead of a truthful but useless zero.
-  local basis="subscriptions" periodCount=0 periodPartial=false revDelta=""
+  local basis="subscriptions" longest=0
   if [[ "$(jq -r '.active + .pastDue' <<<"$computed")" == "0" ]]; then
     basis="payments"
-    local since prevsince revcomputed
-    since="$(date -d "$period days ago" +%s)"
-    prevsince="$(date -d "$(( period * 2 )) days ago" +%s)"
-    ferr="$(fetch_all "/v1/charges?limit=100&created[gte]=$prevsince" "$workdir/charges.json")" ||
-      { printf '%s\n' "$ferr"; exit 0; }
-    # A fetch that filled every page it may has not reached the far end of
-    # the earlier period, and half a period is nothing to compare with. When
-    # it did not even reach the start of the period itself, the figure is a
-    # lower bound and the panel says so.
-    revcomputed="$(jq -c --argjson since "$since" --argjson cap "$(( MAX_PAGES * 100 ))" '
-      (length >= $cap) as $full |
-      [ .[] | select(type == "object" and .status == "succeeded" and .paid == true)
-        | { currency: (.currency // "usd"),
-            net: ((.amount // 0) - (.amount_refunded // 0)),
-            recent: ((.created // 0) >= $since) } ] as $rows |
-      ($rows | map(select(.recent)) | group_by(.currency)
-        | map({currency: .[0].currency, sum: (map(.net) | add // 0 | round), count: length})
-        | sort_by(-.sum)) as $cur |
-      ($cur[0].currency // "usd") as $main |
-      (($rows | map(select((.recent | not) and .currency == $main) | .net) | add // 0) | round) as $prev |
-      { currency: $main,
-        sum: ($cur[0].sum // 0),
-        count: ($cur[0].count // 0),
-        partial: ($full and (([.[] | objects | .created // 0] | min // 0) > $since)),
-        delta: (($cur[0].sum // 0) - $prev),
-        hadPrev: (($full | not) and ($rows | map(select(.recent | not)) | length > 0)),
-        others: ($cur[1:] // []) }' "$workdir/charges.json")" ||
-      die "Could not read Stripe's answer"
-    computed="$(jq -c --argjson rev "$revcomputed" '
-      .currency = $rev.currency
-      | .mrr = $rev.sum
-      | .otherCurrencies = ($rev.others | map({currency, mrr: .sum, count}))' <<<"$computed")"
-    periodCount="$(jq -r '.count // 0' <<<"$revcomputed")"
-    periodPartial="$(jq -r '.partial == true' <<<"$revcomputed")"
-    if [[ "$(jq -r '.hadPrev' <<<"$revcomputed")" == "true" ]]; then
-      revDelta="$(jq -r '.delta' <<<"$revcomputed")"
-    fi
+    for days in "${all[@]}"; do (( days > longest )) && longest="$days"; done
+    ferr="$(fetch_all "/v1/charges?limit=100&created[gte]=$(date -d "$(( longest * 2 )) days ago" +%s)" \
+      "$workdir/charges.json")" || { printf '%s\n' "$ferr"; exit 0; }
+  else
+    # Only MRR goes into the history: revenue over some period would be
+    # compared with MRR on the day the first subscription comes in.
+    record_history "$(jq -r '.mrr' <<<"$computed")" "$(jq -r '.currency' <<<"$computed")"
   fi
+
+  local periods="{}" fig delta
+  for days in "${all[@]}"; do
+    if [[ "$basis" == "payments" ]]; then
+      fig="$(revenue_figures "$days" "$workdir/charges.json")" ||
+        die "Could not read Stripe's answer"
+    else
+      delta="$(history_delta "$(jq -r '.mrr' <<<"$computed")" \
+        "$(jq -r '.currency' <<<"$computed")" "$days")"
+      fig="$(jq -c --argjson delta "${delta:-null}" \
+        '{currency, mrr, count: 0, partial: false, delta: $delta, others: .otherCurrencies}' \
+        <<<"$computed")"
+    fi
+    periods="$(jq -c --arg days "$days" --argjson fig "$(figures_json "$fig")" \
+      '.[$days] = $fig' <<<"$periods")"
+  done
 
   local payments
-  payments="$(payments_json "$mode")"
-
-  local mrr currency delta deltaJson="null"
-  mrr="$(jq -r '.mrr' <<<"$computed")"
-  currency="$(jq -r '.currency' <<<"$computed")"
-
-  record_history "$mrr" "$currency"
-  if [[ "$basis" == "payments" ]]; then
-    delta="$revDelta"
-  else
-    delta="$(history_delta "$mrr" "$currency" "$period")"
-  fi
-  if [[ -n "$delta" ]]; then
-    local sign="+" abs="$delta"
-    if [[ "$delta" == -* ]]; then sign="-"; abs="${delta#-}"; fi
-    deltaJson="$(jq -n --arg t "$sign$(format_amount "$abs" "$currency")" '$t')"
-  fi
-
-  local cents text
-  # Subscriptions in a second currency become one line each: Stripe MRR is a
-  # per-currency figure and pretending to add them up would be making up an
-  # exchange rate.
-  local others="[]" other cur2
-  while IFS= read -r other; do
-    cents="$(jq -r '.mrr // 0' <<<"$other")"
-    cur2="$(jq -r '.currency // "usd"' <<<"$other")"
-    text="$(format_amount "$cents" "$cur2")"
-    others="$(jq -c --argjson acc "$others" --arg text "$text" \
-      '$acc + [{currency, count, mrrText: $text}]' <<<"$other")"
-  done < <(jq -c '.otherCurrencies[]?' <<<"$computed")
+  payments="$(payments_json "$mode" "$workdir/latest.page")"
 
   jq -c \
     --arg mode "$mode" \
-    --arg mrrText "$(format_amount "$mrr" "$currency")" \
-    --arg mrrCompact "$(format_compact "$mrr" "$currency")" \
-    --arg arrText "$(format_amount "$(jq -r '.mrr * 12' <<<"$computed")" "$currency")" \
-    --argjson deltaText "$deltaJson" \
-    --argjson others "$others" \
-    --argjson payments "$payments" \
     --arg basis "$basis" \
     --argjson period "$period" \
-    --argjson periodCount "${periodCount:-0}" \
-    --argjson periodPartial "${periodPartial:-false}" \
+    --argjson periods "$periods" \
+    --argjson payments "$payments" \
     '. + {ok: true, configured: true, demo: false, mode: $mode,
-          mrrText: $mrrText, mrrCompact: $mrrCompact, arrText: $arrText,
-          deltaText: $deltaText, otherCurrencies: $others,
-          basis: $basis, period: $period, periodCount: $periodCount,
-          periodPartial: $periodPartial}
+          basis: $basis, period: $period, periods: $periods}
+     + $periods[$period | tostring]
      + $payments
      | del(.mrr)' <<<"$computed"
 }
@@ -638,7 +685,7 @@ logout)
   ;;
 
 summary)
-  cmd_summary "${2:-}"
+  cmd_summary "${@:2}"
   ;;
 
 demo)
@@ -659,6 +706,6 @@ demo)
   ;;
 
 *)
-  die "Usage: stripe-mrr [status|auth|logout|summary [days]|demo on|off]"
+  die "Usage: stripe-mrr [status|auth|logout|summary [days...]|demo on|off]"
   ;;
 esac
