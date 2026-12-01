@@ -14,7 +14,7 @@
 #   auth             store a key, reading {"key":"rk_..."} on stdin
 #   logout           forget the key
 #   summary [days]   MRR, ARR, counts, latest payments, trend over that many
-#                    days (1 to 90, 30 when left out)
+#                    days (1 to 365, 30 when left out)
 #   demo on|off      invented data for screenshots; writes become no-ops
 #
 # MRR follows Stripe's own definition as closely as the core API allows:
@@ -267,9 +267,9 @@ format_compact() {
 # so it is shape-checked before anything counts with it; what does not fit
 # falls back to 30 rather than failing the whole summary.
 DEFAULT_PERIOD=30
-MAX_PERIOD=90
+MAX_PERIOD=365
 period_days() {
-  if [[ "$1" =~ ^[1-9][0-9]?$ ]] && (( $1 <= MAX_PERIOD )); then
+  if [[ "$1" =~ ^[1-9][0-9]{0,2}$ ]] && (( $1 <= MAX_PERIOD )); then
     printf '%s' "$1"
   else
     printf '%s' "$DEFAULT_PERIOD"
@@ -289,7 +289,7 @@ record_history() {
   jq -c --arg date "$today" --argjson mrr "$mrr" --arg currency "$currency" '
     [ .[] | select(type == "object" and .date != $date) ]
     + [{date: $date, mrr: $mrr, currency: $currency}]
-    | sort_by(.date) | .[-91:]
+    | sort_by(.date) | .[-366:]
   ' <<<"$existing" | write_private "$HISTORY_FILE"
 }
 
@@ -515,7 +515,7 @@ cmd_summary() {
   # charges of the period net of refunds, against the same number of days
   # before that. An account that bills through invoices or one-off checkouts
   # gets a figure that means something instead of a truthful but useless zero.
-  local basis="subscriptions" periodCount=0 revDelta=""
+  local basis="subscriptions" periodCount=0 periodPartial=false revDelta=""
   if [[ "$(jq -r '.active + .pastDue' <<<"$computed")" == "0" ]]; then
     basis="payments"
     local since prevsince revcomputed
@@ -524,7 +524,9 @@ cmd_summary() {
     ferr="$(fetch_all "/v1/charges?limit=100&created[gte]=$prevsince" "$workdir/charges.json")" ||
       { printf '%s\n' "$ferr"; exit 0; }
     # A fetch that filled every page it may has not reached the far end of
-    # the earlier period, and half a period is nothing to compare with.
+    # the earlier period, and half a period is nothing to compare with. When
+    # it did not even reach the start of the period itself, the figure is a
+    # lower bound and the panel says so.
     revcomputed="$(jq -c --argjson since "$since" --argjson cap "$(( MAX_PAGES * 100 ))" '
       (length >= $cap) as $full |
       [ .[] | select(type == "object" and .status == "succeeded" and .paid == true)
@@ -539,6 +541,7 @@ cmd_summary() {
       { currency: $main,
         sum: ($cur[0].sum // 0),
         count: ($cur[0].count // 0),
+        partial: ($full and (([.[] | objects | .created // 0] | min // 0) > $since)),
         delta: (($cur[0].sum // 0) - $prev),
         hadPrev: (($full | not) and ($rows | map(select(.recent | not)) | length > 0)),
         others: ($cur[1:] // []) }' "$workdir/charges.json")" ||
@@ -548,6 +551,7 @@ cmd_summary() {
       | .mrr = $rev.sum
       | .otherCurrencies = ($rev.others | map({currency, mrr: .sum, count}))' <<<"$computed")"
     periodCount="$(jq -r '.count // 0' <<<"$revcomputed")"
+    periodPartial="$(jq -r '.partial == true' <<<"$revcomputed")"
     if [[ "$(jq -r '.hadPrev' <<<"$revcomputed")" == "true" ]]; then
       revDelta="$(jq -r '.delta' <<<"$revcomputed")"
     fi
@@ -596,10 +600,12 @@ cmd_summary() {
     --arg basis "$basis" \
     --argjson period "$period" \
     --argjson periodCount "${periodCount:-0}" \
+    --argjson periodPartial "${periodPartial:-false}" \
     '. + {ok: true, configured: true, demo: false, mode: $mode,
           mrrText: $mrrText, mrrCompact: $mrrCompact, arrText: $arrText,
           deltaText: $deltaText, otherCurrencies: $others,
-          basis: $basis, period: $period, periodCount: $periodCount}
+          basis: $basis, period: $period, periodCount: $periodCount,
+          periodPartial: $periodPartial}
      + $payments
      | del(.mrr)' <<<"$computed"
 }

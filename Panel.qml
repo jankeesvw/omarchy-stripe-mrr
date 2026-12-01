@@ -80,6 +80,7 @@ Panel {
   // after a click is not yet the period that was asked for.
   property int shownPeriod: 30
   property int periodCount: 0
+  property bool periodPartial: false
   property string errorText: ""
   property bool loaded: false
   property bool refreshing: false
@@ -93,12 +94,12 @@ Panel {
 
   readonly property bool chimeEnabled: settings && settings.chime === true
 
-  // How many days the trend looks back. The settings offer the three common
-  // ones; anything else from 1 to 90 can be set in the bar's configuration.
-  readonly property var periodChoices: [7, 30, 90]
+  // How many days the panel looks back. The settings offer the three common
+  // ones; anything else from 1 to 365 can be set in the bar's configuration.
+  readonly property var periodChoices: [7, 30, 365]
   readonly property int period: {
     var days = Math.floor(Number(settings ? settings.period : 0))
-    return days >= 1 && days <= 90 ? days : 30
+    return days >= 1 && days <= 365 ? days : 30
   }
   onPeriodChanged: refresh()
 
@@ -169,6 +170,7 @@ Panel {
     basis = String(payload.basis || "subscriptions")
     shownPeriod = Number(payload.period) || 30
     periodCount = Number(payload.periodCount) || 0
+    periodPartial = payload.periodPartial === true
 
     // The chime rings on new money whether or not anyone is looking; the
     // script counts nothing as new on its very first look, so installing the
@@ -669,7 +671,8 @@ Panel {
             Layout.alignment: Qt.AlignHCenter
             visible: root.basis === "payments"
             text: "REVENUE · LAST " + root.daysText(root.shownPeriod).toUpperCase()
-              + " · " + root.periodCount + (root.periodCount === 1 ? " PAYMENT" : " PAYMENTS")
+              + " · " + root.periodCount + (root.periodPartial ? "+" : "")
+              + (root.periodCount === 1 ? " PAYMENT" : " PAYMENTS")
             textFormat: Text.PlainText
             color: root.foreground
             opacity: 0.5
@@ -863,7 +866,7 @@ Panel {
 
             Text {
               Layout.fillWidth: true
-              text: "Compare over"
+              text: root.basis === "payments" ? "Show the last" : "Compare over the last"
               textFormat: Text.PlainText
               color: root.foreground
               font.family: root.fontFamily

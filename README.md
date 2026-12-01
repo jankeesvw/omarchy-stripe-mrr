@@ -22,13 +22,13 @@ The "vs 30 days ago" line appears once the widget has been running long enough t
 
 ## The period
 
-Thirty days is the default, and the settings (the gear in the panel) change it to 7 or 90. Any other number of days from 1 to 90 works too:
+Thirty days is the default, and the settings (the gear in the panel) change it to 7 or 365. Any other number of days from 1 to 365 works too:
 
 ```bash
 omarchy bar set jankeesvw.stripe-mrr period 14 --json
 ```
 
-The period is what the trend compares against. MRR itself does not depend on it. On an account without live subscriptions, where the headline is plain revenue, it is also the stretch of days that revenue is counted over.
+The period is what the trend compares against. MRR itself does not depend on it. On an account without live subscriptions, where the headline is plain revenue, it is also the stretch of days that revenue is counted over. An account with more than 2000 charges in that stretch gets a plus behind the number of payments, because the widget stops counting there.
 
 ## Setup
 
