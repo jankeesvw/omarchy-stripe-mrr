@@ -227,7 +227,11 @@ Panel {
 
   function saveKey() {
     var key = keyField.text.trim()
-    if (key === "") return
+    // Nothing to store: the period is already saved, so Save just goes back.
+    if (key === "") {
+      closeSettings()
+      return
+    }
     authProc.request = JSON.stringify({ key: key })
     authProc.stdinEnabled = true
     authProc.running = true
