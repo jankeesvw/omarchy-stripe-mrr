@@ -4,7 +4,7 @@ Your monthly recurring revenue, sitting in the bar. Click it and the panel tells
 
 ![The panel, with the MRR up top and the latest payments under it](screenshots/panel.png)
 
-There is also a chime. Flip the toggle in the panel and every new payment rings a soft desk bell, the kind you tap at a reception, whether the panel is open or not. That is either the best or the worst feature of this widget, depending on how your month is going.
+There is also a chime. Flip the toggle in the panel and every new payment rings up on a cash register, drawer and all, whether the panel is open or not. That is either the best or the worst feature of this widget, depending on how your month is going.
 
 And there is the Oligarchy switch. Flip that one and the panel stops being a panel and becomes a gold ingot: a crown, sparkles, the figures engraved into the metal, and a sheen that sweeps across when your pointer arrives. No further justification will be offered.
 
